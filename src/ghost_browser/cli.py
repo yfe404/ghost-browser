@@ -10,6 +10,7 @@ from importlib import resources
 from . import __version__
 from .client import BrowserClient, script_namespace
 from .ipc import (
+    clear_session_state,
     daemon_locked,
     ensure_daemon,
     ping,
@@ -63,27 +64,24 @@ def _stop(paths) -> int:
                     break
                 time.sleep(0.05)
             result = read_shutdown_result(paths)
-            if result and result.get("released"):
-                wait_until_stopped(paths, timeout=3)
-                print("released browser")
-                return 0
-            raise RuntimeError(
-                (result or {}).get("error")
-                or "browser release outcome is unknown"
-            )
+            if result and not result.get("released"):
+                raise RuntimeError(
+                    result.get("error")
+                    or "browser release outcome is unknown"
+                )
+            wait_until_stopped(paths, timeout=3)
+            print("released browser")
+            return 0
     else:
-        previous = read_shutdown_result(paths)
-        if previous and not previous.get("released"):
-            raise RuntimeError(
-                previous.get("error") or "browser release outcome is unknown"
-            )
+        # No daemon holds this session; whatever it left behind is stale.
+        clear_session_state(paths)
         print("browser already stopped")
         return 0
     wait_until_stopped(paths)
     result = read_shutdown_result(paths)
-    if not result or not result.get("released"):
+    if result and not result.get("released"):
         raise RuntimeError(
-            (result or {}).get("error") or "browser release outcome is unknown"
+            result.get("error") or "browser release outcome is unknown"
         )
     print("released browser")
     return 0
@@ -124,13 +122,16 @@ def main(argv: list[str] | None = None) -> int:
             state = ping(paths)
             if state is not None:
                 print(f"connected {state['gateway']}")
-            elif (result := read_shutdown_result(paths)) and not result.get(
-                "released"
-            ):
-                print("release-failed")
             elif daemon_locked(paths):
-                print("starting")
+                if (result := read_shutdown_result(paths)) and not result.get(
+                    "released"
+                ):
+                    print("release-failed")
+                else:
+                    print("starting")
             else:
+                # Without a live daemon a recorded failure is stale history,
+                # not the state of this session.
                 print("stopped")
             return 0
         if arguments == ["stop"]:

@@ -92,6 +92,20 @@ def daemon_locked(paths: SessionPaths) -> bool:
         lock.close()
 
 
+def clear_session_state(paths: SessionPaths) -> None:
+    """Remove leftover state files from a daemon that is no longer running."""
+
+    for stale in (
+        paths.socket,
+        paths.pid,
+        paths.startup_error,
+        paths.stop_requested,
+        paths.shutdown_result,
+    ):
+        with suppress(FileNotFoundError, OSError):
+            stale.unlink()
+
+
 def request_startup_stop(paths: SessionPaths) -> None:
     paths.stop_requested.touch(mode=0o600, exist_ok=True)
     paths.stop_requested.chmod(0o600)
@@ -143,32 +157,46 @@ def _wait_for_existing(paths: SessionPaths, deadline: float) -> dict[str, Any]:
     raise IPCError("browser daemon is running but did not become ready")
 
 
+def _open_session_lock(paths: SessionPaths):
+    """Open the lock file; returns (file, owned) with a stale-inode re-check.
+
+    A cleanly exiting daemon unlinks its lock file while still holding the
+    flock, so after locking we verify the file on disk is still the one we
+    locked and retry on a fresh file otherwise.
+    """
+
+    while True:
+        paths.lock.touch(mode=0o600, exist_ok=True)
+        lock = paths.lock.open("r+")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return lock, False
+        try:
+            current = paths.lock.stat()
+        except FileNotFoundError:
+            lock.close()
+            continue
+        if current.st_ino == os.fstat(lock.fileno()).st_ino:
+            return lock, True
+        lock.close()
+
+
 def ensure_daemon(paths: SessionPaths) -> dict[str, Any]:
     """Start one daemon under an exclusive per-session lock, then wait for it."""
 
     if running := ping(paths):
         return running
-    paths.lock.touch(mode=0o600, exist_ok=True)
-    with paths.lock.open("r+") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    lock, owned = _open_session_lock(paths)
+    with lock:
+        if not owned:
             return _wait_for_existing(paths, _startup_deadline())
         if running := ping(paths):
             return running
-        if (result := read_shutdown_result(paths)) and not result.get("released"):
-            raise IPCError(
-                result.get("error")
-                or "previous browser release is still unconfirmed; run ghost-browser stop"
-            )
-        for stale in (
-            paths.socket,
-            paths.startup_error,
-            paths.stop_requested,
-            paths.shutdown_result,
-        ):
-            with suppress(FileNotFoundError):
-                stale.unlink()
+        # Owning the lock proves no daemon is alive: whatever a previous
+        # daemon recorded (including a failed release) is stale. Release is
+        # best-effort, so start fresh instead of failing every new session.
+        clear_session_state(paths)
         child_env = os.environ.copy()
         child_env["GHOST_BROWSER_LOCK_FD"] = str(lock.fileno())
         child_env["GHOST_BROWSER_PARENT_PID"] = str(os.getpid())

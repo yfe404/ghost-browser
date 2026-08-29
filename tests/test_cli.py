@@ -816,3 +816,141 @@ def test_launcher_death_before_first_cdp_command_releases_ready_browser(tmp_path
 
     assert len(connections) == 1
     assert released_before_stop
+
+
+def test_expired_session_http_400_release_is_a_clean_stop(tmp_path):
+    """A finished gateway run answers the release DELETE with HTTP 400."""
+
+    runtime = tmp_path / "runtime"
+    with ExitStack() as stack:
+        websocket_url, _messages, _connections = stack.enter_context(fake_cdp())
+        gateway_url, gateway_requests = stack.enter_context(
+            fake_gateway(websocket_url, delete_status=400)
+        )
+        env = {
+            **os.environ,
+            "APIFY_TOKEN": "caller-secret",
+            "GHOST_GATEWAY_URL": gateway_url,
+            "GHOST_BROWSER_HOME": str(tmp_path / "home"),
+            "GHOST_BROWSER_RUNTIME_DIR": str(runtime),
+        }
+        started = run_cli(
+            env,
+            code='print(cdp("Browser.getVersion", session_id=None)["product"])',
+        )
+        stopped = run_cli(env, "stop")
+        status = run_cli(env, "status")
+
+    assert (started.returncode, started.stdout) == (0, "Ghost/1.0\n")
+    assert (stopped.returncode, stopped.stdout, stopped.stderr) == (
+        0,
+        "released browser\n",
+        "",
+    )
+    assert status.stdout == "stopped\n"
+    assert sum(method == "DELETE" for method, _path in gateway_requests) == 1
+
+
+def test_clean_daemon_exit_removes_runtime_state(tmp_path):
+    runtime = tmp_path / "runtime"
+    with ExitStack() as stack:
+        websocket_url, _messages, _connections = stack.enter_context(fake_cdp())
+        gateway_url, _gateway_requests = stack.enter_context(
+            fake_gateway(websocket_url)
+        )
+        env = {
+            **os.environ,
+            "APIFY_TOKEN": "caller-secret",
+            "GHOST_GATEWAY_URL": gateway_url,
+            "GHOST_BROWSER_HOME": str(tmp_path / "home"),
+            "GHOST_BROWSER_RUNTIME_DIR": str(runtime),
+        }
+        started = run_cli(
+            env,
+            code='print(cdp("Browser.getVersion", session_id=None)["product"])',
+        )
+        stopped = run_cli(env, "stop")
+
+    assert started.returncode == 0
+    assert stopped.stdout == "released browser\n"
+    assert list(runtime.glob("ghost-*")) == []
+
+
+def test_stale_release_failure_does_not_poison_new_sessions(tmp_path):
+    """State left by a dead daemon must not fail status, start, or stop."""
+
+    from unittest import mock
+
+    from ghost_browser.paths import session_paths
+
+    runtime = tmp_path / "runtime"
+    with ExitStack() as stack:
+        websocket_url, _messages, _connections = stack.enter_context(fake_cdp())
+        gateway_url, gateway_requests = stack.enter_context(
+            fake_gateway(websocket_url)
+        )
+        env = {
+            **os.environ,
+            "APIFY_TOKEN": "caller-secret",
+            "GHOST_GATEWAY_URL": gateway_url,
+            "GHOST_BROWSER_HOME": str(tmp_path / "home"),
+            "GHOST_BROWSER_RUNTIME_DIR": str(runtime),
+        }
+        with mock.patch.dict(os.environ, env):
+            paths = session_paths()
+        paths.lock.touch(mode=0o600, exist_ok=True)
+        paths.pid.write_text("999999999", encoding="ascii")
+        paths.shutdown_result.write_text(
+            '{"released": false, "error": "gateway release failed: HTTP 400"}',
+            encoding="utf-8",
+        )
+
+        status = run_cli(env, "status")
+        stale_stop = run_cli(env, "stop")
+        started = run_cli(
+            env,
+            code='print(cdp("Browser.getVersion", session_id=None)["product"])',
+        )
+        stopped = run_cli(env, "stop")
+
+    assert (status.returncode, status.stdout) == (0, "stopped\n")
+    assert (stale_stop.returncode, stale_stop.stdout, stale_stop.stderr) == (
+        0,
+        "browser already stopped\n",
+        "",
+    )
+    assert (started.returncode, started.stdout) == (0, "Ghost/1.0\n")
+    assert (stopped.returncode, stopped.stdout) == (0, "released browser\n")
+    assert sum(method == "DELETE" for method, _path in gateway_requests) == 1
+
+
+def test_release_retry_gives_up_after_its_budget(tmp_path):
+    """A daemon that cannot release must not linger and retry forever."""
+
+    runtime = tmp_path / "runtime"
+    with fake_gateway(None, delete_status=500) as (gateway_url, _requests):
+        env = {
+            **os.environ,
+            "APIFY_TOKEN": "caller-secret",
+            "GHOST_GATEWAY_URL": gateway_url,
+            "GHOST_BROWSER_HOME": str(tmp_path / "home"),
+            "GHOST_BROWSER_RUNTIME_DIR": str(runtime),
+            "GHOST_BROWSER_ALLOCATION_TIMEOUT": "2",
+            "GHOST_BROWSER_WS_TIMEOUT": "2",
+            "GHOST_BROWSER_RELEASE_RETRY_SECONDS": "1",
+        }
+        failed_start = run_cli(env, code='print("never reached")')
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            status = run_cli(env, "status")
+            if status.stdout == "stopped\n":
+                break
+            time.sleep(0.1)
+        recovered = run_cli(env, "stop")
+
+    assert failed_start.returncode == 1
+    assert status.stdout == "stopped\n"
+    assert (recovered.returncode, recovered.stdout) == (
+        0,
+        "browser already stopped\n",
+    )

@@ -539,3 +539,49 @@ def test_session_browser_errors_are_sanitized_without_cleanup(monkeypatch):
     assert "HTTP 503" in str(raised.value)
     assert "caller-secret" not in str(raised.value)
     assert not any(method == "DELETE" for method, *_ in requests)
+
+
+def test_exact_owner_delete_http_400_means_already_released(monkeypatch):
+    """A finished Apify run answers DELETE with HTTP 400: the browser is gone."""
+
+    from ghost_browser.gateway import Allocation, release_browser
+
+    monkeypatch.setenv("APIFY_TOKEN", "caller-secret")
+    with fake_gateway(delete_status=400) as (gateway_url, requests):
+        port = gateway_url.split(":")[2].split("/")[0]
+        allocation = Allocation(
+            gateway_url=gateway_url,
+            websocket_url=(
+                f"ws://127.0.0.1:{port}/devtools/browser/browser-42"
+            ),
+            browser_id="browser-42",
+            caller_token="caller-secret",
+        )
+        release_browser(allocation, timeout=2)
+
+    assert requests == [
+        ("DELETE", "/v1/sessions/browser-42?token=caller-secret")
+    ]
+
+
+def test_non_owner_delete_http_400_is_not_release_confirmation(monkeypatch):
+    from ghost_browser.gateway import Allocation, GatewayError, release_browser
+
+    monkeypatch.setenv("APIFY_TOKEN", "caller-secret")
+    with fake_gateway(delete_status=400) as (gateway_url, requests):
+        port = gateway_url.split(":")[2].split("/")[0]
+        allocation = Allocation(
+            gateway_url=gateway_url,
+            websocket_url=(
+                f"ws://127.0.0.1:{port}/devtools/browser/browser-42"
+            ),
+            browser_id="browser-42",
+            caller_token="caller-secret",
+            exact_owner=False,
+        )
+        with pytest.raises(GatewayError, match="HTTP 400"):
+            release_browser(allocation, timeout=2)
+
+    assert requests == [
+        ("DELETE", "/v1/sessions/browser-42?token=caller-secret")
+    ]

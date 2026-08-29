@@ -24,7 +24,12 @@ from .gateway import (
 from .ipc import MAX_MESSAGE_BYTES, write_shutdown_result
 from .paths import SessionPaths, session_paths
 from .redaction import redact
-from .settings import allocation_timeout, idle_timeout, websocket_timeout
+from .settings import (
+    allocation_timeout,
+    idle_timeout,
+    release_retry_timeout,
+    websocket_timeout,
+)
 
 
 class BrowserDaemon:
@@ -288,10 +293,16 @@ async def _retry_release(
     paths: SessionPaths,
     allocation: Allocation,
     cleanup_error: Exception | str,
-) -> None:
-    """Keep the secret capability in memory until release is confirmed."""
+) -> bool:
+    """Keep the secret capability in memory until release is confirmed.
+
+    Returns whether the release was eventually confirmed. Retrying is bounded:
+    the gateway expires idle browsers on its own, so once the retry budget is
+    spent the daemon gives up instead of lingering forever.
+    """
 
     delay = 1.0
+    give_up_at = time.monotonic() + release_retry_timeout()
     error: Exception | str = cleanup_error
     while True:
         write_shutdown_result(
@@ -306,6 +317,8 @@ async def _retry_release(
                 ),
             },
         )
+        if time.monotonic() >= give_up_at:
+            return False
         deadline = time.monotonic() + delay
         while time.monotonic() < deadline:
             if paths.stop_requested.exists():
@@ -319,15 +332,14 @@ async def _retry_release(
             error = release_error
             delay = min(delay * 2, 30)
             continue
-        write_shutdown_result(paths, {"released": True})
-        return
+        return True
 
 
 async def _release_once(allocation: Allocation) -> None:
     await asyncio.to_thread(release_browser, allocation)
 
 
-async def run() -> None:
+async def run() -> bool:
     paths = session_paths()
     allocation: Allocation | None = None
     cdp: CDPConnection | None = None
@@ -392,38 +404,59 @@ async def run() -> None:
         released = (
             allocation is None and not release_uncertain
         ) or websocket_released or delete_released
-        result = {"released": released}
         if not released:
-            result["error"] = redact(
-                cleanup_error or "browser release outcome is unknown",
-                allocation.gateway_url if allocation else None,
-                allocation.websocket_url if allocation else None,
-                allocation.browser_id if allocation else None,
-            )
-        write_shutdown_result(paths, result)
-        if not released and allocation and allocation.exact_owner:
-            await _retry_release(
+            write_shutdown_result(
                 paths,
-                allocation,
-                cleanup_error or "browser release outcome is unknown",
+                {
+                    "released": False,
+                    "error": redact(
+                        cleanup_error or "browser release outcome is unknown",
+                        allocation.gateway_url if allocation else None,
+                        allocation.websocket_url if allocation else None,
+                        allocation.browser_id if allocation else None,
+                    ),
+                },
             )
-        for path in (paths.socket, paths.pid, paths.stop_requested):
+            if allocation and allocation.exact_owner:
+                released = await _retry_release(
+                    paths,
+                    allocation,
+                    cleanup_error or "browser release outcome is unknown",
+                )
+        cleanup = [paths.socket, paths.pid, paths.stop_requested]
+        if released:
+            # A confirmed release leaves nothing to report; keep only failed
+            # outcomes on disk so `stop` can surface them.
+            cleanup.append(paths.shutdown_result)
+        for path in cleanup:
             with suppress(FileNotFoundError):
                 path.unlink()
+    return released
 
 
 def _lifetime_lock(paths: SessionPaths):
     inherited = os.environ.get("GHOST_BROWSER_LOCK_FD")
     if inherited is not None:
         return os.fdopen(int(inherited), "r+")
-    paths.lock.touch(mode=0o600, exist_ok=True)
-    lock = paths.lock.open("r+")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    while True:
+        paths.lock.touch(mode=0o600, exist_ok=True)
+        lock = paths.lock.open("r+")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            raise RuntimeError(
+                "another Ghost Browser daemon owns this session"
+            ) from None
+        try:
+            current = paths.lock.stat()
+        except FileNotFoundError:
+            lock.close()
+            continue
+        if current.st_ino == os.fstat(lock.fileno()).st_ino:
+            return lock
+        # The lock file was replaced while acquiring; retry on the new one.
         lock.close()
-        raise RuntimeError("another Ghost Browser daemon owns this session") from None
-    return lock
 
 
 def main() -> None:
@@ -431,7 +464,12 @@ def main() -> None:
         raise SystemExit("Ghost Browser v0.1 requires a POSIX system")
     paths = session_paths()
     with _lifetime_lock(paths):
-        asyncio.run(run())
+        released = asyncio.run(run())
+        if released:
+            # Unlinking while still holding the flock is safe: acquirers
+            # re-check the lock inode after locking and retry on a fresh file.
+            with suppress(FileNotFoundError):
+                paths.lock.unlink()
 
 
 if __name__ == "__main__":

@@ -376,7 +376,10 @@ def release_browser(allocation: Allocation, *, timeout: float = 15) -> None:
                 )
             return
     except urllib.error.HTTPError as error:
-        if error.code == 404 and allocation.exact_owner:
+        if error.code in (400, 404, 410) and allocation.exact_owner:
+            # The gateway no longer knows this session (expired browser or a
+            # finished Apify run answering with HTTP 400). The browser is
+            # already gone, so treat the release as complete.
             return
         last_error: Exception = error
     except (OSError, TimeoutError) as error:

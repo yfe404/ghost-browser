@@ -29,6 +29,10 @@ def idle_timeout() -> float:
     return _seconds("GHOST_BROWSER_IDLE_SECONDS", 600)
 
 
+def release_retry_timeout() -> float:
+    return _seconds("GHOST_BROWSER_RELEASE_RETRY_SECONDS", 600)
+
+
 def startup_wait_timeout() -> float:
     return allocation_timeout() + websocket_timeout() + 10
 
