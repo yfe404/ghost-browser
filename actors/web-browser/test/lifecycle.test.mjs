@@ -19,6 +19,13 @@ test("guard leaves idle decisions to the controller until the extra grace has el
   assert.equal(guardAction(r, maxAge), "release");
   assert.equal(guardAction({ ...r, closing: true }, 1), "release");
 });
+test("activity immediately before the age deadline does not extend it", () => {
+  const start = 10_000;
+  const limit = start + maxAge;
+  const active = { start, last: limit - 1, worker: "test" };
+  assert.equal(guardAction(active, limit - 1), "wait");
+  assert.equal(guardAction(active, limit), "release");
+});
 test("unknown allocation expires distinctly from a confirmed release", () => {
   assert.equal(guardAction({ start: 0 }, unknownRetention - 1), "wait");
   assert.equal(guardAction({ start: 0 }, unknownRetention), "forget-unknown");

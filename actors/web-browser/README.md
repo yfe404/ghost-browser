@@ -10,7 +10,7 @@ Connect your client to `https://mcp.apify.com?tools=OWNER/web-browser`, replacin
 2. Pass the session ID as `session` to `navigate`, `snapshot`, `click`, `type`, `press_key`, `scroll`, `select`, or `screenshot`. For example, `snapshot` with `query: "Example"` searches the last snapshot. Actions that target an element take its `ref` from the returned view.
 3. Call `close` with the session ID. A successful response means the browser run reached a final platform status.
 
-A fresh view issues a new generation of refs. Queries, region expansion (`ref`), and an `offset` read the stored generation. Text responses are capped at 8,000 characters, including the continuation hint. There is no CDP endpoint on this Actor.
+A fresh view replaces the previous refs. Two actions sent together with refs from the same view can leave the second action with an expired ref. Queries, region expansion (`ref`), and an `offset` read the stored generation; omit all three to capture the current page. Text responses are capped at 8,000 characters, including the continuation hint. There is no CDP endpoint on this Actor.
 
 ## Limits
 
@@ -18,6 +18,8 @@ A fresh view issues a new generation of refs. Queries, region expansion (`ref`),
 - **Ingress assumption:** use only the authenticated Server Actor endpoint. The app binds sessions to the platform-supplied caller ID; that ID is not a credential. We have not verified that direct container requests are restricted to authenticated platform ingress. If they are not, unauthorized paid opens are possible. Do not share container URLs, enable this for other accounts, or treat route secrecy as authentication. Wider use requires enforced ingress restrictions or a credential verified by the app.
 - A controller holds at most two sessions, counting pending opens. A restart loses their handles. A call routed to another controller cannot use the original session.
 - Cleanup targets three idle minutes and a fifteen-minute maximum session age. A separate limited-permission run retries releases and checks terminal status. These are not hard platform deadlines: if allocation details are lost or the provider is unavailable, the worker can outlive the session.
+- After a controller abort, a worker can stop before its cleanup record is removed. In one test the guard kept retrying a record for a terminal worker and needed operator cleanup. Verify the recorded worker's platform status before treating a record as stale.
+- Fifteen minutes is not a guaranteed connection duration. In two live tests the browser ended about five minutes after handout despite continued tool calls, including one test with fresh page reads. The cause is unconfirmed.
 - A page action that times out may still have taken effect. Read the resulting page state before repeating an action with side effects.
 
 ## Deployment

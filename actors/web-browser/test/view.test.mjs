@@ -19,6 +19,30 @@ test("oversized page starts with dialog controls and stays inside the text limit
   assert.equal(target(s, "2:e501"), "e501");
   assert.throws(() => target(s, "1:e501"));
 });
+test("every continuation fits the cap and advances through one generation", () => {
+  const s = snapshot(
+    Array.from({ length: 950 }, (_, i) => `- text: Fixture entry ${i}`).join(
+      "\n",
+    ),
+  );
+  let offset = 0;
+  const observed = [];
+  for (;;) {
+    const page = render(s, { offset }, "Session: test");
+    assert.ok(page.length <= 8000);
+    observed.push(
+      ...[...page.matchAll(/Fixture entry (\d+)/g)].map((m) => Number(m[1])),
+    );
+    const next = page.match(/More text: offset (\d+)/);
+    if (!next) break;
+    assert.ok(Number(next[1]) > offset);
+    offset = Number(next[1]);
+  }
+  assert.deepEqual(
+    observed,
+    s.rows.map((_, i) => i),
+  );
+});
 test("query searches offscreen content and preserves a complete hit before continuing", () => {
   const s = snapshot(
     Array.from(
