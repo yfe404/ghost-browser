@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # No LLM in the Actor; the page is a capped accessibility snapshot

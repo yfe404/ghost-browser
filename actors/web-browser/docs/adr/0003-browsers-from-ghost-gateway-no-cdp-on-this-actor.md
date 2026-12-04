@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Browsers come from ghost-gateway; this Actor does not serve CDP

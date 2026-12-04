@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # The Actor is an MCP server; `open` returns a session ID and every later call names it

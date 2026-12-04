@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # No destination policy for pages: private demo only
