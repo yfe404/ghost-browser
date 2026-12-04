@@ -300,7 +300,6 @@ async function main() {
   }
   const timer = setInterval(sweepLocal, 5000);
   timer.unref();
-  let inspectUntil = Number(process.env.INSPECT_HEADER_NAMES_UNTIL) || 0;
   const serverHttp = http
     .createServer(async (req, res) => {
       if (req.url === "/" && req.method === "GET") {
@@ -323,13 +322,6 @@ async function main() {
       ) {
         res.writeHead(403).end();
         return;
-      }
-      if (Date.now() < inspectUntil) {
-        inspectUntil = 0;
-        console.log(
-          "Standby request header names:",
-          Object.keys(req.headers).sort().join(", "),
-        );
       }
       let m, transport;
       try {

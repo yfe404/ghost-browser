@@ -2,15 +2,55 @@
 
 An MCP client can open a remote browser and use it across tool calls. The client decides what to do; the Actor does not call a model. Each session has its own browser and is bound to the caller's Apify user ID.
 
-## Use a session
+## Connect
 
-Connect your client to `https://mcp.apify.com?tools=OWNER/web-browser`, replacing `OWNER` with the private Actor owner's username. Send the owner's authorization in the HTTP header, not the URL. The MCP server prefixes the following tool names with the Actor's name.
+Point your MCP client at `https://mcp.apify.com?tools=OWNER/web-browser`. Replace `OWNER` with the private Actor owner's username. Send the owner's token in the Authorization header, not the URL. The MCP server prefixes the tool names below with the Actor's name.
 
-1. Call `open` with `{"url":"https://example.com"}`. Save the returned session ID. An optional two-letter `country` selects a proxy country; the default is `US`. Repeating `open` starts another paid session.
-2. Pass the session ID as `session` to `navigate`, `snapshot`, `click`, `type`, `press_key`, `scroll`, `select`, or `screenshot`. For example, `snapshot` with `query: "Example"` searches the last snapshot. Actions that target an element take its `ref` from the returned view.
-3. Call `close` with the session ID. A successful response means the browser run reached a final platform status.
+## Sessions
 
-A fresh view replaces the previous refs. Two actions sent together with refs from the same view can leave the second action with an expired ref. Queries, region expansion (`ref`), and an `offset` read the stored generation; omit all three to capture the current page. Text responses are capped at 8,000 characters, including the continuation hint. There is no CDP endpoint on this Actor.
+Your client calls `open` to create a browser. Save the returned session ID and send it with every later call. Repeating `open` starts another paid browser. A controller holds up to two sessions, including opens in progress.
+
+The Actor starts cleanup after three idle minutes or fifteen minutes from allocation, whichever comes first. Call `close` to end the session sooner. A dead or unknown session returns an error such as `Session not found or expired.`; it never opens a replacement.
+
+## Tools
+
+A page view contains text and element references (`ref`). Each fresh view replaces the previous refs. Make one action at a time and take the next ref from its response. Text responses are limited to 8,000 characters, including continuation hints.
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `open` | Optional: `url`, `country` (two uppercase letters; default `US`) | Session ID and initial view. If the browser opened but the page could not be read, the ID is still returned. |
+| `navigate` | `session`, `url` | Fresh view of the HTTP or HTTPS page. |
+| `snapshot` | `session`; optional: `query`, `ref`, `offset` | With no options, a fresh view. A query searches the last snapshot; a ref expands a region; an offset reads more rows. |
+| `click` | `session`, `ref` | View after the click, or a message explaining what could not be confirmed. |
+| `type` | `session`, `ref`, `text` | Replaces the field's contents and returns a fresh view. |
+| `press_key` | `session`, `ref`, `key` | Fresh view after pressing a supported key such as `Enter` or `Escape`. |
+| `select` | `session`, `ref`, `label` | Selects a visible option in a native dropdown and returns a fresh view. |
+| `scroll` | `session`, `pixels` (−4,000 to 4,000) | Fresh view after scrolling vertically. Negative values scroll up. |
+| `screenshot` | `session` | A viewport JPEG of at most 100,000 bytes, or an error. |
+| `close` | `session` | `Browser run ended.` after the platform confirms termination; otherwise an error. |
+
+## Example: submit a test form
+
+These calls use shortened tool names and trimmed, illustrative responses. Replace `SESSION` and the sample refs with the values from your own run.
+
+```text
+open {"url":"https://www.selenium.dev/selenium/web/web-form.html"}
+→ Session: SESSION
+  textbox "Text input" [ref=1:e11]
+
+type {"session":"SESSION","ref":"1:e11","text":"Maple"}
+→ textbox "Text input" [ref=2:e11]: Maple
+  button "Submit" [ref=2:e40]
+
+click {"session":"SESSION","ref":"2:e40"}
+→ heading "Form submitted"
+  paragraph: Received!
+
+close {"session":"SESSION"}
+→ Browser run ended.
+```
+
+This Actor does not expose a CDP endpoint.
 
 ## Limits
 
