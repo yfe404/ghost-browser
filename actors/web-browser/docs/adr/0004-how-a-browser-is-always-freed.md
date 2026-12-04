@@ -22,6 +22,11 @@ asks for a browser, it writes the session to a ledger in a key-value store and c
 If either step fails, `open` fails and no browser starts. The Actor writes the browser run's ID to the ledger
 before it connects to the browser.
 
+The gateway adds a third, independent release. It reserves browser time when it hands out a browser and releases
+the browser when that time is up. The Actor asks for 15 minutes, the same as its own limit, and sends the gateway
+a health request every minute while a browser is live, because the gateway is otherwise stopped as idle after 5
+minutes. In our test, a browser reserved for 1 minute and then left alone ended after 60 seconds.
+
 **This is best-effort cleanup, not a guarantee.** The only limit the platform enforces is the browser run's own
 timeout, which is 1 hour today.
 
@@ -37,11 +42,12 @@ timeout, which is 1 hour today.
 
 ## Consequences
 
-- A browser can run for up to 1 hour after its session ended in these cases:
-  - The gateway is unavailable, so the release cannot be delivered. The guard retries.
-  - The reply to a browser request is lost and the gateway also loses its own record of that browser. With a
-    healthy gateway, a browser that nobody connects to ended after about 2 minutes in our test.
-  - The Actor and its guard both fail, or the Apify API or the key-value store is unavailable.
+- While the gateway is healthy, a browser that the Actor fails to close ends when its 15-minute reservation
+  ends, and a browser that nobody connects to ended after about 2 minutes in our test.
+- A browser can run for up to 1 hour only if the gateway fails without cleaning up, for example when its run is
+  killed before it releases its browsers. The guard then retries the release but cannot force it.
+- Under limited permissions the guard cannot delete a record in the store of a controller that died. It notes
+  the result in its own store instead. A stale record in a dead controller's store is not a running browser.
 - Each run of this Actor admits at most two sessions, counting opens in progress. This is not a limit for the
   account: the platform can start several runs of this Actor.
 - A task that needs more than 15 minutes must open a new session and start again.
