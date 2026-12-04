@@ -1,0 +1,9 @@
+{
+  "actorSpecification": 1,
+  "name": "web-browser",
+  "title": "Web Browser",
+  "version": "0.1",
+  "description": "A private, session-based browser over MCP.",
+  "dockerfile": "../Dockerfile",
+  "webServerMcpPath": "/mcp"
+}
