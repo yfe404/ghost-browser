@@ -55,13 +55,6 @@ export const erase = (store, key) =>
     undefined,
     true,
   );
-export const ledgerStore = async (parent) =>
-  (
-    await request(
-      `${api}/key-value-stores?name=web-browser-${id(parent).toLowerCase()}`,
-      "POST",
-    )
-  ).data.id;
 export async function* keys(store) {
   let after = "";
   do {
@@ -73,9 +66,12 @@ export async function* keys(store) {
   } while (after);
 }
 export async function startGuard() {
+  const build = (await runInfo(identity.run)).buildNumber;
+  if (!/^\d+\.\d+\.\d+$/.test(build))
+    throw Error("Cannot verify controller build.");
   return (
     await request(
-      `${api}/acts/${id(identity.actor)}/runs?timeout=4200&memory=256`,
+      `${api}/acts/${id(identity.actor)}/runs?timeout=4200&memory=256&build=${encodeURIComponent(build)}`,
       "POST",
       { mode: "reaper", parent: identity.run },
     )

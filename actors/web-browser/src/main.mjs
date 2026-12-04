@@ -10,8 +10,10 @@ import {
   withSession,
   reap,
   sweepLocal,
+  shutdown,
 } from "./lifecycle.mjs";
 import { capture, render, target } from "./view.mjs";
+import { initialView } from "./lease-policy.mjs";
 const sid = z.string().uuid(),
   element = z.string().max(80),
   url = z.string().max(4000),
@@ -26,12 +28,25 @@ function failure(e) {
     let tag = blocker.match(/<([a-z0-9-]+)\b/i)?.[1];
     return `Click intercepted by another ${tag || "page element"}. The target did not receive the click.`;
   }
+  if (/element was detached|element is detached/i.test(msg))
+    return "The target detached during the action; its outcome was not confirmed.";
+  if (
+    /element is not visible|element is not stable|element is not enabled/i.test(
+      msg,
+    )
+  )
+    return "The target did not remain visible, stable and enabled for the action.";
+  if (
+    /waiting for locator\('aria-ref=/.test(msg) &&
+    !/locator resolved to/.test(msg)
+  )
+    return "The referenced target could not be resolved before the deadline.";
   if (/Timeout|timeout/i.test(msg))
     return "The browser operation timed out; its outcome was not confirmed.";
   const net = msg.match(/net::[A-Z_]+/);
   if (net) return "Navigation failed: " + net[0];
   if (
-    /^(Invalid URL|Only http|Session |Reference |Release pending|Cleanup guard|This run already|Service returned HTTP)/.test(
+    /^(Invalid URL|Only http|Session |Reference |Release pending|Cleanup guard|This run already|Service returned HTTP|Click unconfirmed:)/.test(
       msg,
     )
   )
@@ -86,12 +101,7 @@ function server(user) {
     async (a) => {
       if (a.url) validURL(a.url);
       let s = await open(user, a.country);
-      try {
-        if (a.url) await navigate(s, a.url);
-        return await pageView(s, `Session: ${s.id}`);
-      } catch (e) {
-        return `Session: ${s.id}\n${failure(e)}`;
-      }
+      return initialView(s, a.url, navigate, pageView, failure);
     },
   );
   add(
@@ -139,8 +149,33 @@ function server(user) {
     { session: sid, ref: element },
     (a) =>
       withSession(user, a.session, async (s) => {
-        await s.page.getByRef(target(s, a.ref)).click({ timeout });
-        return pageView(s);
+        const locator = s.page.getByRef(target(s, a.ref));
+        try {
+          await locator.click({ timeout });
+        } catch (e) {
+          const detail = failure(e);
+          if (detail.startsWith("The browser operation timed out")) {
+            // Observe current state only. It does not prove what blocked the original click.
+            const present = await locator.count().catch(() => null);
+            const visible =
+              present === 1
+                ? await locator.isVisible().catch(() => null)
+                : null;
+            const after =
+              present === 0
+                ? "Target no longer resolves."
+                : visible === false
+                  ? "Target is now hidden."
+                  : "No specific blocker was reported.";
+            throw Error(`Click unconfirmed: ${after}`);
+          }
+          throw e;
+        }
+        try {
+          return await pageView(s);
+        } catch {
+          return "Click completed; the resulting view could not be captured.";
+        }
       }),
     false,
     true,
@@ -183,6 +218,78 @@ function server(user) {
     false,
     true,
   );
+  add(
+    "scroll",
+    "Scrolls the page vertically by the given number of CSS pixels and returns a fresh view.",
+    { session: sid, pixels: z.number().int().min(-4000).max(4000) },
+    (a) =>
+      withSession(user, a.session, async (s) => {
+        await s.page.evaluate(
+          (d) => window.scrollBy({ top: d, behavior: "instant" }),
+          a.pixels,
+        );
+        return pageView(s);
+      }),
+  );
+  add(
+    "select",
+    "Selects an option by its visible label in a referenced native select element.",
+    { session: sid, ref: element, label: z.string().min(1).max(300) },
+    (a) =>
+      withSession(user, a.session, async (s) => {
+        await s.page
+          .getByRef(target(s, a.ref))
+          .selectOption({ label: a.label }, { timeout });
+        return pageView(s);
+      }),
+    false,
+    true,
+  );
+  m.registerTool(
+    "screenshot",
+    {
+      description:
+        "Returns a viewport JPEG of the named session, up to 100 KB.",
+      inputSchema: { session: sid },
+      annotations: {
+        title: "screenshot",
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (a) => {
+      try {
+        return await withSession(user, a.session, async (s) => {
+          for (const quality of [60, 30, 10, 1]) {
+            const data = await s.page.screenshot({
+              type: "jpeg",
+              quality,
+              scale: "css",
+              timeout,
+            });
+            if (data.length <= 100000)
+              return {
+                content: [
+                  {
+                    type: "image",
+                    mimeType: "image/jpeg",
+                    data: data.toString("base64"),
+                  },
+                ],
+              };
+          }
+          return {
+            ...out("Viewport could not be encoded within the JPEG size limit."),
+            isError: true,
+          };
+        });
+      } catch (e) {
+        return { ...out(failure(e)), isError: true };
+      }
+    },
+  );
   return m;
 }
 async function main() {
@@ -193,7 +300,7 @@ async function main() {
   }
   const timer = setInterval(sweepLocal, 5000);
   timer.unref();
-  http
+  const serverHttp = http
     .createServer(async (req, res) => {
       if (req.url === "/" && req.method === "GET") {
         res.writeHead(200).end("Ready");
@@ -242,6 +349,19 @@ async function main() {
       ),
       "0.0.0.0",
     );
+  const stop = async () => {
+    clearInterval(timer);
+    serverHttp.close();
+    const deadline = setTimeout(() => process.exit(1), 25000);
+    deadline.unref();
+    try {
+      await shutdown();
+    } finally {
+      clearTimeout(deadline);
+    }
+  };
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
 }
 main().catch(() => {
   console.error("Actor failed to initialize.");

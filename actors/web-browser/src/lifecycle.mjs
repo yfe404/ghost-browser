@@ -7,28 +7,26 @@ import {
   read,
   put,
   erase,
-  ledgerStore,
   keys,
   startGuard,
   allocate,
   connect,
   release,
 } from "./platform.mjs";
-export const idle = 180000,
-  maxAge = 900000;
+import { idle, maxAge, guardAction, recoverKnown } from "./lease-policy.mjs";
 export const sessions = new Map();
-let storeP, guardId, guardLock;
-const store = () =>
-  (storeP ??= ledgerStore(identity.run).catch((e) => {
-    storeP = null;
-    throw e;
-  }));
+let guardId, guardLock;
+const store = () => identity.store;
 async function live(id) {
   if (!id) return false;
   const run = await runInfo(id);
   if (run.status !== "RUNNING") return false;
   let beat = await read(run.defaultKeyValueStoreId, "READY");
-  return beat?.parent === identity.run && Date.now() - beat.at < 45000;
+  return (
+    beat?.parent === identity.run &&
+    !beat.retiring &&
+    Date.now() - beat.at < 45000
+  );
 }
 async function ensureGuard() {
   if (await live(guardId)) return;
@@ -39,42 +37,76 @@ async function ensureGuard() {
   }
   throw Error("Cleanup guard not ready; no browser allocated.");
 }
-async function guard() {
+async function guard(key) {
   if (!guardLock)
     guardLock = ensureGuard().finally(() => {
       guardLock = null;
     });
-  return guardLock;
+  await guardLock;
+  const g = await runInfo(guardId);
+  for (let i = 0; i < 30; i++) {
+    const beat = await read(g.defaultKeyValueStoreId, "READY");
+    if (
+      beat?.parent === identity.run &&
+      !beat.retiring &&
+      beat.seen?.includes(key) &&
+      Date.now() - beat.at < 45000
+    )
+      return;
+    if (beat?.retiring) break;
+    await delay(500);
+  }
+  throw Error(
+    "Cleanup guard did not acknowledge the session; no browser allocated.",
+  );
 }
 export async function reap(parent) {
   const p = await runInfo(parent);
   if (p.actId !== identity.actor) throw Error("Invalid parent");
-  const st = await ledgerStore(parent);
+  const st = p.defaultKeyValueStoreId;
   let nonempty = Date.now();
   for (;;) {
-    await put(identity.store, "READY", { parent, at: Date.now() });
-    let any = false;
+    const seen = [];
     for await (const key of keys(st)) {
       if (!key.startsWith("s_")) continue;
-      any = true;
       const r = await read(st, key);
       if (!r || r.parent !== parent) continue;
-      if (!r.worker) continue;
-      if (
-        r.closing ||
-        Date.now() - r.last >= idle ||
-        Date.now() - r.start >= maxAge
-      ) {
+      let action = guardAction(r, Date.now());
+      if (action === "forget-unknown") {
+        await put(st, "UNKNOWN_" + key, {
+          outcome: "expired without worker identity",
+          start: r.start,
+          at: Date.now(),
+        });
+        await erase(st, key);
+        continue;
+      }
+      seen.push(key);
+      if (action === "release") {
         try {
-          if (await release(r)) await erase(st, key);
+          // Re-read activity immediately before requesting release. The controller owns idle while healthy.
+          const current = await read(st, key);
+          if (
+            current &&
+            guardAction(current, Date.now()) === "release" &&
+            (await release(current))
+          )
+            await erase(st, key);
         } catch {
           /* retry on next pass */
         }
       }
     }
-    if (any) nonempty = Date.now();
-    if (Date.now() - nonempty > 90000) return;
-    await delay(10000);
+    if (seen.length) nonempty = Date.now();
+    const retiring = Date.now() - nonempty > 90000;
+    await put(identity.store, "READY", {
+      parent,
+      at: Date.now(),
+      seen,
+      retiring,
+    });
+    if (retiring) return;
+    await delay(5000);
   }
 }
 export function validURL(value) {
@@ -88,7 +120,15 @@ export function validURL(value) {
     throw Error("Only http and https URLs without credentials are supported.");
   return u.href;
 }
+let stopping = false;
+export async function shutdown() {
+  stopping = true;
+  await Promise.allSettled(
+    [...sessions.values()].filter((s) => !s.pending).map(close),
+  );
+}
 export async function open(user, country) {
+  if (stopping) throw Error("Session service is stopping.");
   if (sessions.size >= 2) throw Error("This run already holds two sessions.");
   const id = randomUUID(),
     key = "s_" + id;
@@ -105,21 +145,29 @@ export async function open(user, country) {
   try {
     st = await store();
     await put(st, key, s.rec);
-    await guard();
+    await guard(key);
     allocating = true;
     const a = await allocate(country);
     Object.assign(s.rec, a.known);
     await put(st, key, s.rec);
+    await put(st, "METRIC_" + key, {
+      start: s.rec.start,
+      handout: Date.now(),
+      worker: s.rec.worker,
+      guard: guardId,
+    });
+    if (stopping) throw Error("Session service is stopping.");
     s.browser = await connect(chromium, a.socket);
     s.page =
       s.browser.contexts()[0]?.pages()[0] ||
       (await s.browser.contexts()[0].newPage());
     sessions.set(id, s);
+    if (stopping) throw Error("Session service is stopping.");
     s.browser.on("disconnected", () => void close(s).catch(() => {}));
     return s;
   } catch (e) {
     if (s.rec.worker) {
-      await close(s).catch(() => {});
+      await recoverKnown(sessions, s, close).catch(() => {});
     } else if (!allocating) {
       if (st) await erase(st, key).catch(() => {});
       sessions.delete(id);
