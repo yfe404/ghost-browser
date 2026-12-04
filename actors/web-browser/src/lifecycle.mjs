@@ -10,6 +10,7 @@ import {
   keys,
   startGuard,
   allocate,
+  pingProvider,
   connect,
   release,
 } from "./platform.mjs";
@@ -65,37 +66,49 @@ export async function reap(parent) {
   if (p.actId !== identity.actor) throw Error("Invalid parent");
   const st = p.defaultKeyValueStoreId;
   let nonempty = Date.now();
+  const completed = new Map();
   for (;;) {
     const seen = [];
     for await (const key of keys(st)) {
       if (!key.startsWith("s_")) continue;
       const r = await read(st, key);
       if (!r || r.parent !== parent) continue;
+      const marker = r.worker ?? "unknown";
+      if (completed.get(key) === marker) continue;
+      const failure = (step, status) =>
+        put(identity.store, "ERROR_" + key, { step, status });
       let action = guardAction(r, Date.now());
-      if (action === "forget-unknown") {
-        await put(st, "UNKNOWN_" + key, {
-          outcome: "expired without worker identity",
-          start: r.start,
-          at: Date.now(),
-        });
-        await erase(st, key);
-        continue;
-      }
-      seen.push(key);
-      if (action === "release") {
+      if (action !== "wait") {
         try {
-          // Re-read activity immediately before requesting release. The controller owns idle while healthy.
           const current = await read(st, key);
+          if (!current) continue;
           if (
-            current &&
-            guardAction(current, Date.now()) === "release" &&
-            (await release(current))
-          )
-            await erase(st, key);
+            current.worker === r.worker &&
+            guardAction(current, Date.now()) === action &&
+            (action === "forget-unknown" ||
+              (await release(current, 15000, failure)))
+          ) {
+            // Commit the outcome to the guard's own store before attempting optional parent cleanup.
+            await put(identity.store, "DONE_" + key, {
+              worker: r.worker ?? null,
+              outcome: r.worker
+                ? "terminal verified"
+                : "expired without worker identity",
+              at: Date.now(),
+            });
+            completed.set(key, marker);
+            try {
+              await erase(st, key);
+            } catch (e) {
+              await failure("lease delete", e.status ?? null);
+            }
+            continue;
+          }
         } catch {
-          /* retry on next pass */
+          /* Retry unconfirmed outcomes. */
         }
       }
+      seen.push(key);
     }
     if (seen.length) nonempty = Date.now();
     const retiring = Date.now() - nonempty > 90000;
@@ -164,6 +177,14 @@ export async function open(user, country) {
     sessions.set(id, s);
     if (stopping) throw Error("Session service is stopping.");
     s.browser.on("disconnected", () => void close(s).catch(() => {}));
+    s.capTimer = setTimeout(
+      () => {
+        console.log("Controller age deadline: releasing worker", s.rec.worker);
+        void close(s).catch(() => {});
+      },
+      Math.max(0, s.rec.start + maxAge - Date.now()),
+    );
+    s.capTimer.unref();
     return s;
   } catch (e) {
     if (s.rec.worker) {
@@ -182,6 +203,7 @@ export async function close(s) {
   const work = (async () => {
     const st = await store();
     s.rec.closing = true;
+    clearTimeout(s.capTimer);
     await put(st, s.key, s.rec);
     await s.browser?.close().catch(() => {});
     if (!(await release(s.rec)))
@@ -215,7 +237,15 @@ export async function withSession(user, id, fn) {
   s.queue = job.catch(() => {});
   return job;
 }
+let nextPing = 0;
 export function sweepLocal() {
+  if (
+    Date.now() >= nextPing &&
+    [...sessions.values()].some((s) => !s.pending && !s.rec.closing)
+  ) {
+    nextPing = Date.now() + 60_000;
+    void pingProvider().catch(() => console.warn("Provider heartbeat failed."));
+  }
   for (const s of sessions.values())
     if (
       !s.pending &&
@@ -223,6 +253,9 @@ export function sweepLocal() {
       (s.rec.closing ||
         Date.now() - s.rec.last >= idle ||
         Date.now() - s.rec.start >= maxAge)
-    )
+    ) {
+      if (!s.rec.closing && Date.now() - s.rec.start >= maxAge)
+        console.log("Controller age deadline: releasing worker", s.rec.worker);
       void close(s).catch(() => {});
+    }
 }

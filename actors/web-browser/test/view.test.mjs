@@ -52,6 +52,8 @@ test("query searches offscreen content and preserves a complete hit before conti
     ).join("\n"),
   );
   const result = render(s, { query: "Amount" });
+  assert.match(result, /from the last snapshot/);
+  assert.match(render(s, { query: "no such offer" }), /from the last snapshot/);
   assert.ok(result.length <= 8000);
   let n = Number(result.match(/offset (\d+)/)[1]);
   assert.ok(render(s, { query: "Amount", offset: n }).includes(s.rows[n].text));

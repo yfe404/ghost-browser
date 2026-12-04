@@ -78,6 +78,7 @@ export function render(s, { query, ref: expand, offset }, header = "") {
     while (end < rows.length && rows[end].depth > rows[idx].depth) end++;
   }
   if (query) {
+    body += "Query results from the last snapshot (not a fresh page read).\n";
     const q = query.toLocaleLowerCase();
     for (let i = idx; i < rows.length; i++) {
       if (!rows[i].text.toLocaleLowerCase().includes(q)) continue;

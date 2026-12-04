@@ -20,16 +20,25 @@ function id(value) {
     throw Error("Invalid service identifier");
   return value;
 }
-async function request(url, method = "GET", value, optional = false) {
+async function request(
+  url,
+  method = "GET",
+  value,
+  optional = false,
+  extra = {},
+) {
   const res = await fetch(url, {
     method,
-    headers: headers(),
+    headers: { ...headers(), ...extra },
     body: value === undefined ? undefined : JSON.stringify(value),
     redirect: "error",
     signal: AbortSignal.timeout(45000),
   });
   if (optional && res.status === 404) return null;
-  if (!res.ok) throw Error(`Service returned HTTP ${res.status}`);
+  if (!res.ok)
+    throw Object.assign(Error(`Service returned HTTP ${res.status}`), {
+      status: res.status,
+    });
   let body = await res.text();
   return body ? JSON.parse(body) : null;
 }
@@ -82,7 +91,7 @@ export function releaseRoute(host, browser) {
     throw Error("Invalid browser provider host");
   return `https://${host}/v1/sessions/${id(browser)}`;
 }
-export async function allocate(country) {
+function gatewayOrigin() {
   const g = new URL(e.BROWSER_GATEWAY_URL);
   if (
     g.protocol !== "https:" ||
@@ -91,11 +100,21 @@ export async function allocate(country) {
     g.password
   )
     throw Error("Invalid configured provider");
-  const m = await request(`${g.origin}/v1/sessions`, "POST", {});
+  return g.origin;
+}
+export async function pingProvider() {
+  const result = await request(`${gatewayOrigin()}/healthz`);
+  if (result?.ok !== true) throw Error("Provider health check failed.");
+}
+export async function allocate(country) {
+  const origin = gatewayOrigin();
+  const m = await request(`${origin}/v1/sessions`, "POST", {});
   const a = await request(
-    `${g.origin}/v1/sessions/${id(m.session)}/browser`,
+    `${origin}/v1/sessions/${id(m.session)}/browser`,
     "POST",
     { country },
+    false,
+    { "x-ghost-minutes": "15" },
   );
   const socket = new URL(a.cdp.webSocketDebuggerUrl);
   if (
@@ -123,13 +142,25 @@ export async function connect(chromium, socket) {
     timeout: 18000,
   });
 }
-export async function release(record, deadline = 15000) {
+export async function release(
+  record,
+  deadline = 15000,
+  onFailure = async () => {},
+) {
   if (!record.worker) return false;
-  const status = async () => ended((await runInfo(record.worker)).status);
+  const status = async () => {
+    try {
+      return ended((await runInfo(record.worker)).status);
+    } catch (e) {
+      await onFailure("status read", e.status ?? null);
+      throw e;
+    }
+  };
   if (await status()) return true;
   try {
     await request(releaseRoute(record.host, record.browser), "DELETE");
-  } catch {
+  } catch (e) {
+    await onFailure("release", e.status ?? null);
     /* only platform state confirms completion */
   }
   const until = Date.now() + deadline;
